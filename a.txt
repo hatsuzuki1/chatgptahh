@@ -1,0 +1,199 @@
+
+#!/bin/bash
+
+# Debian CyberPatriot Security Hardening
+# Run as root: sudo bash hardening.sh
+
+set -u
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Run this script as root: sudo bash $0"
+    exit 1
+fi
+
+LOG="/root/cyberpatriot-hardening.log"
+BACKUP="/root/cyberpatriot-backup-$(date +%Y%m%d-%H%M%S)"
+
+mkdir -p "$BACKUP"
+exec > >(tee -a "$LOG") 2>&1
+
+echo "======================================"
+echo " DEBIAN CYBERPATRIOT HARDENING"
+echo "======================================"
+
+backup_file() {
+    if [[ -f "$1" ]]; then
+        mkdir -p "$BACKUP$(dirname "$1")"
+        cp -a "$1" "$BACKUP$1"
+    fi
+}
+
+echo "[1] Updating Debian..."
+
+apt-get update
+apt-get upgrade -y
+
+echo "[2] Configuring password policies..."
+
+backup_file /etc/login.defs
+
+sed -i 's/^PASS_MAX_DAYS.*/PASS_MAX_DAYS 90/' /etc/login.defs
+sed -i 's/^PASS_MIN_DAYS.*/PASS_MIN_DAYS 1/' /etc/login.defs
+sed -i 's/^PASS_WARN_AGE.*/PASS_WARN_AGE 7/' /etc/login.defs
+
+# Apply aging to regular user accounts
+while IFS=: read -r username password uid gid gecos home shell; do
+    if [[ "$uid" -ge 1000 && "$uid" -lt 65534 ]]; then
+        echo "Applying password aging to $username"
+        chage -m 1 -M 90 -W 7 "$username"
+    fi
+done < /etc/passwd
+
+echo "[3] Securing SSH..."
+
+if command -v sshd >/dev/null 2>&1; then
+    mkdir -p /etc/ssh/sshd_config.d
+
+    backup_file /etc/ssh/sshd_config
+
+    SSHCONF="/etc/ssh/sshd_config.d/99-cyberpatriot-hardening.conf"
+
+    backup_file "$SSHCONF"
+
+    cat > "$SSHCONF" <<'EOF'
+PermitRootLogin no
+MaxAuthTries 4
+X11Forwarding no
+PermitEmptyPasswords no
+EOF
+
+    if sshd -t; then
+        systemctl reload ssh 2>/dev/null || \
+        systemctl reload sshd 2>/dev/null || true
+        echo "SSH configuration applied."
+    else
+        echo "WARNING: SSH configuration invalid. Restore backup."
+        rm -f "$SSHCONF"
+    fi
+fi
+
+echo "[4] Configuring UFW firewall..."
+
+if ! command -v ufw >/dev/null 2>&1; then
+    apt-get install -y ufw
+fi
+
+if command -v ufw >/dev/null 2>&1; then
+    ufw default deny incoming
+    ufw default allow outgoing
+
+    # Preserve SSH access if SSH is installed
+    if command -v sshd >/dev/null 2>&1; then
+        ufw allow OpenSSH
+    fi
+
+    ufw --force enable
+    ufw status verbose
+fi
+
+echo "[5] Securing temporary directories..."
+
+chmod 1777 /tmp
+chmod 1777 /var/tmp
+chmod 700 /root
+
+echo "[6] Securing Apache if installed..."
+
+if command -v apache2ctl >/dev/null 2>&1; then
+
+    mkdir -p /etc/apache2/conf-available
+
+    backup_file /etc/apache2/conf-available/security.conf
+
+    cat > /etc/apache2/conf-available/security.conf <<'EOF'
+ServerTokens Prod
+ServerSignature Off
+TraceEnable Off
+EOF
+
+    a2enconf security
+
+    if apache2ctl configtest; then
+        systemctl reload apache2
+        echo "Apache security settings applied."
+    else
+        echo "WARNING: Apache configuration test failed."
+    fi
+fi
+
+echo "[7] Checking for suspicious cron jobs..."
+
+echo "--- System cron ---"
+cat /etc/crontab 2>/dev/null
+
+echo "--- Cron directories ---"
+ls -la /etc/cron.d /etc/cron.daily /etc/cron.hourly
+
+echo "--- User crontabs ---"
+for user in $(cut -f1 -d: /etc/passwd); do
+    crontab -u "$user" -l 2>/dev/null
+done
+
+echo "--- Suspicious cron references ---"
+grep -RniE 'ncat|nc -|netcat|/dev/tcp|bash -i|curl.*sh|wget.*sh' \
+    /etc/cron* /var/spool/cron 2>/dev/null || true
+
+echo "[8] Checking unauthorized users..."
+
+echo "--- All accounts ---"
+cut -d: -f1,3,6,7 /etc/passwd
+
+echo "--- Accounts with UID 0 ---"
+awk -F: '$3 == 0 {print}' /etc/passwd
+
+echo "--- Accounts with interactive shells ---"
+awk -F: '$7 ~ /(bash|sh|zsh)$/ {print $1, $3, $7}' /etc/passwd
+
+echo "--- Sudo privileges ---"
+getent group sudo
+
+echo "[9] Checking listening network ports..."
+
+ss -tulpn
+
+echo "[10] Checking running services..."
+
+systemctl --type=service --state=running
+
+echo "[11] Checking installed security-related packages..."
+
+dpkg -l | grep -Ei \
+'apache|nginx|squid|telnet|ftp|netcat|ncat|aircrack|wireshark|john|hydra'
+
+echo "[12] Checking suspicious processes..."
+
+ps aux --sort=-%cpu | head -30
+
+echo "[13] Checking world-writable files..."
+
+find /etc /usr/local/bin /usr/local/sbin \
+    -xdev -type f -perm -0002 -ls 2>/dev/null
+
+echo "[14] Checking system updates..."
+
+apt list --upgradable 2>/dev/null
+
+echo "[15] Checking firewall status..."
+
+ufw status verbose
+
+echo "======================================"
+echo " HARDENING SCRIPT COMPLETED"
+echo "======================================"
+
+echo "Backup directory: $BACKUP"
+echo "Audit log: $LOG"
+
+echo "IMPORTANT:"
+echo "Review suspicious users, services, cron jobs,"
+echo "and listening ports manually."
